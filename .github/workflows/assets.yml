@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pillow
+      - run: pip install pillow google-play-scraper pycountry
       - run: python tools/build_assets.py feed.json art
       - name: Commit art/
         run: |
