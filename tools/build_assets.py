@@ -154,7 +154,7 @@ def main():
     if not recs:
         raise SystemExit("kayit yok; art/ guncellenmedi")
     os.makedirs(os.path.join(OUT, "ic"), exist_ok=True)
-    pc_of = publisher_countries(recs, os.path.join(OUT, "pubcountry.json"))
+    pc_of = lambda r: ""  # yayinci ulkesi 17.12.2026 kapatildi (publisher_countries kullanilmiyor)
 
     # onceki eslesme: gun -> (kimlik sirasi, sayfa adlari), kimlik -> (sh, ix)
     prev_day, prev_pos = {}, {}
