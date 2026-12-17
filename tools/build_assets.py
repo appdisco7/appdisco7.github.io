@@ -11,6 +11,14 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 from urllib.parse import unquote
 from PIL import Image
+try:
+    import pycountry
+except Exception:
+    pycountry = None
+try:
+    from google_play_scraper import app as gp_app
+except Exception:  # yerel test
+    gp_app = None
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else "feed.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "art"
@@ -45,6 +53,97 @@ def fetch(u):
     return None
 
 
+ALIAS = {"usa": "US", "u.s.a": "US", "u.s.": "US", "us": "US", "united states of america": "US", "america": "US",
+         "uk": "GB", "u.k.": "GB", "england": "GB", "scotland": "GB", "great britain": "GB",
+         "turkey": "TR", "türkiye": "TR", "turkiye": "TR", "korea": "KR", "south korea": "KR",
+         "republic of korea": "KR", "vietnam": "VN", "viet nam": "VN", "russia": "RU", "hong kong": "HK",
+         "hong kong sar": "HK", "taiwan": "TW", "uae": "AE", "dubai": "AE", "czech republic": "CZ",
+         "china": "CN", "p.r. china": "CN", "prc": "CN", "macau": "MO", "iran": "IR", "palestine": "PS"}
+PUB_LIMIT = int(os.environ.get("PUB_LIMIT", "1500"))   # calisma basina en cok yeni yayinci sorgusu
+
+
+def country_of(addr):
+    """Gelistirici adresinin son satirlarindan ulke kodu."""
+    if not addr:
+        return ""
+    parts = [x.strip(" .") for x in re.split(r"[\n,]", addr) if x.strip(" .")]
+    for x in reversed(parts[-3:]):
+        base = re.sub(r"[\d-]+", " ", x).split()
+        for cand in [x, " ".join(base)] + [" ".join(base[-n:]) for n in (3, 2, 1) if len(base) > n]:
+            k = cand.lower()
+            if not k:
+                continue
+            if k in ALIAS:
+                return ALIAS[k]
+            if len(k) <= 2:      # CA, GA, IN gibi eyalet kisaltmalari ulke sanilmasin
+                continue
+            if pycountry:
+                try:
+                    return pycountry.countries.lookup(cand).alpha_2
+                except LookupError:
+                    pass
+                try:
+                    return pycountry.countries.search_fuzzy(cand)[0].alpha_2 if len(cand) > 3 else ""
+                except LookupError:
+                    pass
+    return ""
+
+
+def norm_pub(n):
+    n = re.sub(r"[^a-z0-9]+", " ", (n or "").lower())
+    n = re.sub(r"\b(ltd|llc|inc|limited|co|corp|corporation|gmbh|sa|as|a s|anonim sirketi|ltd sti|pte|oy|ab|games?|studios?)\b", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+def publisher_countries(recs, path):
+    """Yayinci -> ulke (Google Play gelistirici adresinden). Onbellek art/pubcountry.json."""
+    try:
+        cache = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        cache = {}
+    todo = {}
+    for r in recs:
+        if r["platform"] == "Android" and r.get("artist"):
+            k = "a|" + r["artist"]
+            if k not in cache and k not in todo:
+                todo[k] = str(r["id"])
+    todo = list(todo.items())[:PUB_LIMIT]
+
+    def look(item):
+        k, pkg = item
+        if not gp_app:
+            return k, None
+        for attempt in range(2):
+            try:
+                d = gp_app(pkg, lang="en", country="us")
+                return k, country_of(d.get("developerAddress") or "") or "?"
+            except Exception as e:
+                if "not found" in str(e).lower():
+                    return k, "?"
+                time.sleep(2 + attempt * 3)
+        return k, None
+    t0, got = time.time(), 0
+    with ThreadPoolExecutor(8) as ex:
+        for k, c in ex.map(look, todo):
+            if c is not None:
+                cache[k] = c
+                got += 1
+    json.dump(cache, open(path, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    by_name = {}
+    for k, c in cache.items():
+        if c and c != "?":
+            by_name.setdefault(norm_pub(k[2:]), c)
+    print(f"yayinci ulkesi: {got}/{len(todo)} yeni sorgu, onbellek {len(cache)}, {time.time()-t0:.0f} sn")
+
+    def of(r):
+        if r["platform"] == "Android":
+            c = cache.get("a|" + (r.get("artist") or ""), "")
+            if c and c != "?":
+                return c
+        return by_name.get(norm_pub(r.get("artist")), "")
+    return of
+
+
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
@@ -55,6 +154,7 @@ def main():
     if not recs:
         raise SystemExit("kayit yok; art/ guncellenmedi")
     os.makedirs(os.path.join(OUT, "ic"), exist_ok=True)
+    pc_of = publisher_countries(recs, os.path.join(OUT, "pubcountry.json"))
 
     # onceki eslesme: gun -> (kimlik sirasi, sayfa adlari), kimlik -> (sh, ix)
     prev_day, prev_pos = {}, {}
@@ -107,7 +207,7 @@ def main():
                         "n": r.get("name") or "", "a": r.get("artist") or "", "u": r.get("url") or "",
                         "au": r.get("artist_url") or "", "m": r.get("market") or "",
                         "t": 1 if r.get("tracked") else 0, "st": r.get("status") or "",
-                        "up": r.get("updates") or 0, "rl": r.get("relaunch_of") or "",
+                        "up": r.get("updates") or 0, "rl": r.get("relaunch_of") or "", "pc": pc_of(r),
                         "sh": sh, "ix": ix})
     # artik kullanilmayan paketleri sil (eski NN.webp duzeni dahil)
     for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
