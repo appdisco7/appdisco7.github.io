@@ -1,0 +1,38 @@
+name: AppDisco artifact verisi
+
+# discover.yml (caner777/store-monitor) index.html'i push edince calisir.
+# index.html -> art/data.json + art/ic/NN.webp (ikon paketleri).
+# Claude'un gunluk gorevi (TR 07:00) art/ klasorunu artifact'a tasir.
+on:
+  push:
+    branches: [main]
+    paths: [index.html]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assets
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pillow
+      - run: python tools/build_assets.py index.html art
+      - name: Commit art/
+        run: |
+          git config user.name "appdisco-bot"
+          git config user.email "appdisco-bot@users.noreply.github.com"
+          git add -A art
+          if git diff --cached --quiet; then echo "degisiklik yok"; exit 0; fi
+          git commit -m "art: $(date -u +%F) [skip ci]"
+          for i in 1 2 3; do git pull --rebase -q && git push && exit 0; sleep 5; done
+          exit 1
