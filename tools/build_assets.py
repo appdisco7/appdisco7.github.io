@@ -23,6 +23,7 @@ except Exception:  # yerel test
 SRC = sys.argv[1] if len(sys.argv) > 1 else "feed.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "art"
 RANKS = sys.argv[3] if len(sys.argv) > 3 else "ranks.json"
+WATCH = sys.argv[4] if len(sys.argv) > 4 else "watch.json"
 RANK_WINDOW = 90   # artifact'a giden son gun sayisi (arsivin tamami ranks.json'da kalir)
 PX = 96
 PER = 256
@@ -154,17 +155,29 @@ def build_ranks():
         arc = json.load(open(RANKS, encoding="utf-8"))
     except Exception as e:
         print("ranks.json yok/okunamadi:", e)
-        return {}, None
-    charts, apps = arc.get("charts") or {}, arc.get("apps") or {}
+        arc = {}
+    try:
+        warc = json.load(open(WATCH, encoding="utf-8"))
+    except Exception:
+        warc = {}
+    charts, apps = arc.get("charts") or {}, dict(arc.get("apps") or {})
     dates = sorted({d for c in charts.values() for d in c})[-RANK_WINDOW:]
-    if not dates:
-        return {}, None
     used = []
     for d in dates:
         for c in charts.values():
             for x in c.get(d, []):
                 used.append(str(x))
     used = list(dict.fromkeys(used))
+    wgames = {k: g for k, g in (warc.get("games") or {}).items() if g.get("on")}
+    wkeys = []
+    for k, g in wgames.items():
+        ik = g["id"]
+        wkeys.append(ik)
+        if ik not in apps and (g.get("meta") or {}).get("icon"):
+            apps[ik] = {"icon": g["meta"]["icon"]}
+    if not used and not wkeys:
+        return {}, None
+    pool = list(dict.fromkeys(used + wkeys))
     order_path = os.path.join(OUT, "rank_icons.json")
     try:
         order = json.load(open(order_path, encoding="utf-8"))
@@ -172,7 +185,7 @@ def build_ranks():
         order = {"ids": [], "miss": []}
     pos = {k: i for i, k in enumerate(order["ids"])}
     miss = set(order.get("miss", []))
-    new = [k for k in used if k not in pos and k not in miss and apps.get(k, {}).get("icon")]
+    new = [k for k in pool if k not in pos and k not in miss and apps.get(k, {}).get("icon")]
     with ThreadPoolExecutor(32) as ex:
         ims = list(ex.map(lambda k: fetch(apps[k]["icon"]), new))
     add = []
@@ -224,8 +237,18 @@ def build_ranks():
     out = {"generated": arc.get("generated", ""), "country": arc.get("country", "US"), "dates": dates,
            "charts": {c: [[idx[str(x)] for x in v.get(d, [])] for d in dates] for c, v in charts.items()},
            "apps": alist, "sheets": sheets}
-    with open(os.path.join(OUT, "ranks.json"), "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    if dates:
+        with open(os.path.join(OUT, "ranks.json"), "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    wout = {"generated": warc.get("generated", ""), "countries": warc.get("countries", []), "sheets": sheets, "games": []}
+    for k, g in wgames.items():
+        p = pos.get(g["id"])
+        wout["games"].append({"k": k, "p": g["p"], "id": g["id"], "added": g.get("added", ""), "meta": g.get("meta") or {},
+                              "hist": (g.get("hist") or [])[-120:],
+                              "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
+    with open(os.path.join(OUT, "watch.json"), "w", encoding="utf-8") as f:
+        json.dump(wout, f, ensure_ascii=False, separators=(",", ":"))
+    out["has_ranks"] = bool(dates)
     print(f"ranks: {len(dates)} gun, {len(alist)} oyun, {len(add)} yeni ikon, paket {sorted(sheets)}")
     return sheets, out
 
@@ -309,7 +332,9 @@ def main():
     for sh in sorted(sheets):
         man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
     if rk:
-        man["ranks.json"] = sha(os.path.join(OUT, "ranks.json"))
+        if rk.get("has_ranks"):
+            man["ranks.json"] = sha(os.path.join(OUT, "ranks.json"))
+        man["watch.json"] = sha(os.path.join(OUT, "watch.json"))
         for sh in sorted(rsheets):
             man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
