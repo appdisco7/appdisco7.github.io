@@ -167,6 +167,13 @@ def build_ranks():
         for c in charts.values():
             for x in c.get(d, []):
                 used.append(str(x))
+    rising = arc.get("rising") or {}
+    rweeks = {}
+    for key, weeks in rising.items():
+        for wk in sorted(weeks)[-4:]:
+            rweeks.setdefault(key, []).append(wk)
+            for r in weeks[wk]:
+                used.append(str(r["id"]))
     used = list(dict.fromkeys(used))
     wgames = {k: g for k, g in (warc.get("games") or {}).items() if g.get("on")}
     wkeys = []
@@ -236,7 +243,10 @@ def build_ranks():
                       "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
     out = {"generated": arc.get("generated", ""), "country": arc.get("country", "US"), "dates": dates,
            "charts": {c: [[idx[str(x)] for x in v.get(d, [])] for d in dates] for c, v in charts.items()},
-           "apps": alist, "sheets": sheets}
+           "apps": alist, "sheets": sheets,
+           "rising": {key: [{"week": wk, "rows": [dict(r, i=idx[str(r["id"])]) for r in rising[key][wk] if str(r["id"]) in idx]}
+                            for wk in wks] for key, wks in rweeks.items()},
+           "wranks": arc.get("watch_ranks") or {}}
     if dates:
         with open(os.path.join(OUT, "ranks.json"), "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
