@@ -1,57 +1,37 @@
 #!/usr/bin/env python3
-"""AppDisco artifact verisi: index.html -> art/data.json + art/ic/NN.webp ikon paketleri.
+"""AppDisco artifact verisi: feed.json -> art/data.json + art/ic/<YYYYMMDD>-<n>.webp + art/manifest.json
 
 GitHub Actions'ta (appdisco7/appdisco7.github.io, assets.yml) calisir. Pillow gerekir.
-Cikti art/ klasorune yazilir; Claude'un gunluk gorevi bu klasoru artifact'a tasir.
+Ikonlar gun gun paketlenir; bir gunun oyun listesi degismediyse o gunun paketleri
+yeniden uretilmez (onceki art/data.json'dan eslesme alinir). manifest.json her dosyanin
+sha256'sini tutar; Claude'un gunluk gorevi yalnizca degisen dosyalari artifact'a yukler.
 """
-import html, json, os, re, sys, io, time, glob
+import hashlib, io, json, os, re, sys, time, glob
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
+from urllib.parse import unquote
 from PIL import Image
 
-SRC = sys.argv[1] if len(sys.argv) > 1 else "index.html"
+SRC = sys.argv[1] if len(sys.argv) > 1 else "feed.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "art"
-PX = 96            # ikon kenari (px)
-PER = 256          # paket basina ikon (16x16)
+PX = 96
+PER = 256
 COLS = 16
 QUAL = int(os.environ.get("ICON_QUALITY", "60"))
-BUDGET = 45 * 1024 * 1024   # tum paketler icin ust sinir (artifact cagri siniri 64 MB)
-OFFLINE = os.environ.get("ICON_OFFLINE")  # test: ikon indirme yerine renkli kare
-
-
-def flag2cc(f):
-    cps = [ord(c) - 0x1F1E6 + 65 for c in f if 0x1F1E6 <= ord(c) <= 0x1F1FF]
-    return "".join(map(chr, cps)) if len(cps) == 2 else ""
-
-
-def parse(s):
-    upd = re.search(r"Son guncelleme: ([^<]+)", s).group(1).strip()
-    recs = []
-    for sec in re.finditer(r'<section class="day" data-date="([\d-]+)">(.*?)</section>', s, re.S):
-        d, body = sec.group(1), sec.group(2)
-        for c in re.finditer(r'<div class="card([^"]*)" data-plat="(\w+)" data-cats="([^"]*)"[^>]*>(.*?)</a></div>', body, re.S):
-            cls, plat, cats, inner = c.groups()
-
-            def g(p):
-                m = re.search(p, inner, re.S)
-                return html.unescape(m.group(1)) if m else ""
-            recs.append({
-                "d": d, "p": "i" if plat == "ios" else "a", "c": cats.split(),
-                "n": g(r'class="nm" title="([^"]*)"'), "a": g(r'class="pub"[^>]*title="([^"]*)"'),
-                "u": g(r'class="ic" href="([^"]*)"'), "au": g(r'class="pub" href="([^"]*)"'),
-                "i": g(r'<img[^>]*src="([^"]*)"'), "m": flag2cc(g(r'class="flag">([^<]*)<')),
-                "t": 1 if "tracked" in cls else 0, "nw": 1 if "new" in cls.split() else 0,
-            })
-    return upd, recs
+OFFLINE = os.environ.get("ICON_OFFLINE")
 
 
 def small_url(u):
-    u = re.sub(r"/\d+x\d+bb\.(jpg|png|webp)$", "/%dx%dbb.jpg" % (PX, PX), u)   # App Store
-    u = re.sub(r"=s\d+$", "=s%d" % PX, u)                                        # Google Play
+    u = re.sub(r"/\d+x\d+bb\.(jpg|png|webp)$", "/%dx%dbb.jpg" % (PX, PX), u)
+    u = re.sub(r"=s\d+$", "=s%d" % PX, u)
+    if "googleusercontent.com" in u and not re.search(r"=[sw]\d+", u):
+        u += "=s%d" % PX
     return u
 
 
 def fetch(u):
+    if not u:
+        return None
     if OFFLINE:
         h = abs(hash(u))
         return Image.new("RGB", (PX, PX), (h % 256, (h >> 8) % 256, (h >> 16) % 256))
@@ -65,55 +45,86 @@ def fetch(u):
     return None
 
 
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
 def main():
-    s = open(SRC, encoding="utf-8").read()
-    upd, recs = parse(s)
+    feed = json.load(open(SRC, encoding="utf-8"))
+    recs = feed.get("records") or []
     if not recs:
         raise SystemExit("kayit yok; art/ guncellenmedi")
-    # sayfadaki siralama: yeni gun ustte, takip edilen once, isim
-    recs.sort(key=lambda r: (-int(r["d"].replace("-", "")), -r["t"], r["n"].casefold()))
-
-    t0 = time.time()
-    with ThreadPoolExecutor(32) as ex:
-        ims = list(ex.map(lambda r: fetch(r["i"]) if r["i"] else None, recs))
-    ok = sum(1 for x in ims if x is not None)
-    print(f"ikon: {ok}/{len(recs)} indirildi, {time.time()-t0:.0f} sn")
-
     os.makedirs(os.path.join(OUT, "ic"), exist_ok=True)
-    for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
-        os.remove(f)
-    k = 0
-    for r, im in zip(recs, ims):
-        r["s"] = -1
-        if im is not None:
-            r["s"] = k
-            k += 1
-    good = [im for im in ims if im is not None]
-    q = QUAL
-    while True:
-        blobs = []
-        for si in range(0, len(good), PER):
-            chunk = good[si:si + PER]
-            rows = (len(chunk) + COLS - 1) // COLS
-            sheet = Image.new("RGB", (COLS * PX, rows * PX), (238, 238, 238))
-            for j, im in enumerate(chunk):
-                sheet.paste(im, ((j % COLS) * PX, (j // COLS) * PX))
-            b = io.BytesIO()
-            sheet.save(b, "WEBP", quality=q, method=4)
-            blobs.append(b.getvalue())
-        total = sum(map(len, blobs))
-        if total <= BUDGET or q <= 30:
-            break
-        q -= 10
-    for n, b in enumerate(blobs):
-        open(os.path.join(OUT, "ic", "%02d.webp" % n), "wb").write(b)
+
+    # onceki eslesme: gun -> (kimlik sirasi, sayfa adlari), kimlik -> (sh, ix)
+    prev_day, prev_pos = {}, {}
+    try:
+        old = json.load(open(os.path.join(OUT, "data.json"), encoding="utf-8"))
+        for r in old.get("records", []):
+            if "id" in r and "sh" in r:
+                prev_day.setdefault(r["d"], []).append((r["p"], r["id"]))
+                prev_pos[(r["p"], r["id"])] = (r["sh"], r["ix"])
+    except Exception:
+        pass
+
+    by_day = {}
     for r in recs:
-        r.pop("i", None)
-    meta = {"generated": upd, "px": PX, "per": PER, "cols": COLS, "sheets": len(blobs),
-            "records": recs}
+        by_day.setdefault(r["released"], []).append(r)
+    out, sheets, rebuilt, t0 = [], {}, [], time.time()
+    for day in sorted(by_day, reverse=True):
+        rs = sorted(by_day[day], key=lambda r: ("i" if r["platform"] == "iOS" else "a", str(r["id"])))
+        ids = [("i" if r["platform"] == "iOS" else "a", str(r["id"])) for r in rs]
+        tag = day.replace("-", "")
+        same = sorted(prev_day.get(day, [])) == sorted(ids) and all(
+            prev_pos[k][0] == "" or os.path.exists(os.path.join(OUT, "ic", prev_pos[k][0] + ".webp")) for k in ids if k in prev_pos)
+        if same:
+            pos = {k: prev_pos[k] for k in ids}
+        else:
+            rebuilt.append(day)
+            with ThreadPoolExecutor(32) as ex:
+                ims = list(ex.map(lambda r: fetch(r.get("icon")), rs))
+            for f in glob.glob(os.path.join(OUT, "ic", tag + "-*.webp")):
+                os.remove(f)
+            pos, good = {}, []
+            for k, im in zip(ids, ims):
+                if im is None:
+                    pos[k] = ("", -1)
+                else:
+                    pos[k] = ("%s-%d" % (tag, len(good) // PER), len(good) % PER)
+                    good.append(im)
+            for si in range(0, len(good), PER):
+                chunk = good[si:si + PER]
+                rows = (len(chunk) + COLS - 1) // COLS
+                sheet = Image.new("RGB", (COLS * PX, rows * PX), (238, 238, 238))
+                for j, im in enumerate(chunk):
+                    sheet.paste(im, ((j % COLS) * PX, (j // COLS) * PX))
+                sheet.save(os.path.join(OUT, "ic", "%s-%d.webp" % (tag, si // PER)), "WEBP", quality=QUAL, method=4)
+        for r, k in zip(rs, ids):
+            sh, ix = pos[k]
+            if sh:
+                sheets[sh] = sheets.get(sh, 0) + 1
+            out.append({"id": k[1], "d": day, "p": k[0], "c": [c.lower() for c in (r.get("cats") or [])],
+                        "n": r.get("name") or "", "a": r.get("artist") or "", "u": r.get("url") or "",
+                        "au": r.get("artist_url") or "", "m": r.get("market") or "",
+                        "t": 1 if r.get("tracked") else 0, "st": r.get("status") or "",
+                        "up": r.get("updates") or 0, "rl": r.get("relaunch_of") or "",
+                        "sh": sh, "ix": ix})
+    # artik kullanilmayan paketleri sil (eski NN.webp duzeni dahil)
+    for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
+        if os.path.basename(f)[:-5] not in sheets:
+            os.remove(f)
+    data = {"generated": feed.get("generated", ""), "new_days": feed.get("new_days", 30),
+            "follow_days": feed.get("follow_days", 90), "px": PX, "per": PER, "cols": COLS,
+            "sheets": sheets, "records": out}
     with open(os.path.join(OUT, "data.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"{len(recs)} kayit, {len(blobs)} paket, {total/1048576:.1f} MB (kalite {q}), guncelleme {upd}")
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    man = {"data.json": sha(os.path.join(OUT, "data.json"))}
+    for sh in sorted(sheets):
+        man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
+    with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"generated": data["generated"], "files": man}, f, indent=1)
+    size = sum(os.path.getsize(os.path.join(OUT, "ic", s + ".webp")) for s in sheets) / 1048576
+    print(f"{len(out)} kayit, {len(sheets)} paket ({size:.1f} MB), yeniden uretilen gun: {len(rebuilt)} {rebuilt[:10]}, {time.time()-t0:.0f} sn")
 
 
 if __name__ == "__main__":
