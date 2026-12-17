@@ -244,7 +244,7 @@ def build_ranks():
     for k, g in wgames.items():
         p = pos.get(g["id"])
         wout["games"].append({"k": k, "p": g["p"], "id": g["id"], "added": g.get("added", ""), "meta": g.get("meta") or {},
-                              "hist": (g.get("hist") or [])[-120:],
+                              "hist": (g.get("hist") or [])[-120:], "upd": g.get("upd") or [], "st": g.get("status") or "",
                               "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
     with open(os.path.join(OUT, "watch.json"), "w", encoding="utf-8") as f:
         json.dump(wout, f, ensure_ascii=False, separators=(",", ":"))
