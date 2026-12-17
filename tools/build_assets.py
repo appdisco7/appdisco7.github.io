@@ -22,6 +22,8 @@ except Exception:  # yerel test
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else "feed.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "art"
+RANKS = sys.argv[3] if len(sys.argv) > 3 else "ranks.json"
+RANK_WINDOW = 90   # artifact'a giden son gun sayisi (arsivin tamami ranks.json'da kalir)
 PX = 96
 PER = 256
 COLS = 16
@@ -144,6 +146,90 @@ def publisher_countries(recs, path):
     return of
 
 
+def build_ranks():
+    """ranks.json (ST ABD iOS Games chart arsivi) -> art/ranks.json + art/ic/r-<n>.webp.
+    Ikon sirasi art/rank_icons.json'da sabit tutulur (yalnizca sona eklenir); boylece yalnizca
+    yeni ikon eklenen son paket degisir."""
+    try:
+        arc = json.load(open(RANKS, encoding="utf-8"))
+    except Exception as e:
+        print("ranks.json yok/okunamadi:", e)
+        return {}, None
+    charts, apps = arc.get("charts") or {}, arc.get("apps") or {}
+    dates = sorted({d for c in charts.values() for d in c})[-RANK_WINDOW:]
+    if not dates:
+        return {}, None
+    used = []
+    for d in dates:
+        for c in charts.values():
+            for x in c.get(d, []):
+                used.append(str(x))
+    used = list(dict.fromkeys(used))
+    order_path = os.path.join(OUT, "rank_icons.json")
+    try:
+        order = json.load(open(order_path, encoding="utf-8"))
+    except Exception:
+        order = {"ids": [], "miss": []}
+    pos = {k: i for i, k in enumerate(order["ids"])}
+    miss = set(order.get("miss", []))
+    new = [k for k in used if k not in pos and k not in miss and apps.get(k, {}).get("icon")]
+    with ThreadPoolExecutor(32) as ex:
+        ims = list(ex.map(lambda k: fetch(apps[k]["icon"]), new))
+    add = []
+    for k, im in zip(new, ims):
+        if im is None:
+            miss.add(k)
+        else:
+            pos[k] = len(order["ids"]); order["ids"].append(k); add.append((pos[k], im))
+    # yalnizca yeni ikon dusen paketleri guncelle (yoksa bastan uret)
+    touched = sorted({i // PER for i, _ in add})
+    for si in sorted(set(touched) | {i // PER for i in range(len(order["ids"])) if not os.path.exists(os.path.join(OUT, "ic", "r-%d.webp" % (i // PER)))}):
+        ids = order["ids"][si * PER:(si + 1) * PER]
+        rows = (len(ids) + COLS - 1) // COLS
+        path = os.path.join(OUT, "ic", "r-%d.webp" % si)
+        sheet = Image.new("RGB", (COLS * PX, rows * PX), (238, 238, 238))
+        have = {}
+        try:
+            old = Image.open(path).convert("RGB")
+            sheet.paste(old, (0, 0))
+            have = {j for j in range(min(len(ids), (old.size[1] // PX) * COLS))}
+        except Exception:
+            pass
+        fresh = {i: im for i, im in add}
+        need = [(j, ids[j]) for j in range(len(ids)) if j not in have and si * PER + j not in fresh]
+        with ThreadPoolExecutor(32) as ex:
+            got = list(ex.map(lambda t: fetch(apps.get(t[1], {}).get("icon")), need))
+        for (j, _), im in zip(need, got):
+            if im is not None:
+                sheet.paste(im, ((j % COLS) * PX, (j // COLS) * PX))
+        for i, im in add:
+            if i // PER == si:
+                j = i % PER
+                sheet.paste(im, ((j % COLS) * PX, (j // COLS) * PX))
+        sheet.save(path, "WEBP", quality=QUAL, method=4)
+    order["miss"] = sorted(miss)
+    json.dump(order, open(order_path, "w", encoding="utf-8"), separators=(",", ":"))
+    sheets = {}
+    for i in range(len(order["ids"])):
+        n = "r-%d" % (i // PER)
+        sheets[n] = sheets.get(n, 0) + 1
+    idx, alist = {}, []
+    for k in used:
+        a = apps.get(k, {})
+        p = pos.get(k)
+        idx[k] = len(alist)
+        alist.append({"id": k, "n": a.get("n", ""), "a": a.get("a", ""), "au": a.get("au", ""), "u": a.get("u", ""),
+                      "g": a.get("g", []), "r": a.get("r", ""),
+                      "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
+    out = {"generated": arc.get("generated", ""), "country": arc.get("country", "US"), "dates": dates,
+           "charts": {c: [[idx[str(x)] for x in v.get(d, [])] for d in dates] for c, v in charts.items()},
+           "apps": alist, "sheets": sheets}
+    with open(os.path.join(OUT, "ranks.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"ranks: {len(dates)} gun, {len(alist)} oyun, {len(add)} yeni ikon, paket {sorted(sheets)}")
+    return sheets, out
+
+
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
@@ -209,9 +295,10 @@ def main():
                         "t": 1 if r.get("tracked") else 0, "st": r.get("status") or "",
                         "up": r.get("updates") or 0, "rl": r.get("relaunch_of") or "", "pc": pc_of(r),
                         "sh": sh, "ix": ix})
+    rsheets, rk = build_ranks()
     # artik kullanilmayan paketleri sil (eski NN.webp duzeni dahil)
     for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
-        if os.path.basename(f)[:-5] not in sheets:
+        if os.path.basename(f)[:-5] not in sheets and os.path.basename(f)[:-5] not in rsheets:
             os.remove(f)
     data = {"generated": feed.get("generated", ""), "new_days": feed.get("new_days", 30),
             "follow_days": feed.get("follow_days", 90), "px": PX, "per": PER, "cols": COLS,
@@ -221,6 +308,10 @@ def main():
     man = {"data.json": sha(os.path.join(OUT, "data.json"))}
     for sh in sorted(sheets):
         man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
+    if rk:
+        man["ranks.json"] = sha(os.path.join(OUT, "ranks.json"))
+        for sh in sorted(rsheets):
+            man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"generated": data["generated"], "files": man}, f, indent=1)
     size = sum(os.path.getsize(os.path.join(OUT, "ic", s + ".webp")) for s in sheets) / 1048576
