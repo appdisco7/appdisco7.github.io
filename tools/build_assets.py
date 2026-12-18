@@ -293,12 +293,36 @@ def build_creatives():
     except Exception as e:
         print("creatives.json yok/okunamadi:", e)
         return {}, None
-    rising, watched, apps = arc.get("rising") or {}, arc.get("watched") or {}, arc.get("apps") or {}
-    rweeks = {k: sorted(v)[-4:] for k, v in rising.items()}
-    units = []
-    for k, wks in rweeks.items():
-        for wk in wks:
-            units += rising[k][wk]
+    rising, watched, apps = arc.get("rising") or {}, arc.get("tracked") or {}, arc.get("apps") or {}
+    # her kategori icin son hafta: ag basina ilk 30 (Top) + onceki haftaya gore payi en cok artan 80 (Fastest growing)
+    sel = {}
+    for k, weeks in rising.items():
+        wks = sorted(weeks)
+        if not wks:
+            continue
+        cur = weeks[wks[-1]]
+        prev = {u["id"]: u.get("share") or 0 for u in weeks[wks[-2]]} if len(wks) > 1 else None
+        rows = []
+        for u in cur:
+            r = dict(u)
+            if prev is not None:
+                r["prev"] = prev.get(u["id"], 0)
+                r["was"] = 1 if u["id"] in prev else 0
+            rows.append(r)
+        top = [r for r in rows if (r.get("rank") or 999) <= 30]
+        grow = sorted((r for r in rows if prev is not None), key=lambda r: (r.get("share") or 0) - r["prev"], reverse=True)[:80]
+        for r in grow:
+            r["g"] = 1
+        ids, out_rows = set(), []
+        for r in top + grow:
+            if r["id"] in ids:
+                for x in out_rows:
+                    if x["id"] == r["id"] and r.get("g"):
+                        x["g"] = 1
+                continue
+            ids.add(r["id"]); out_rows.append(r)
+        sel[k] = {"week": wks[-1], "prev_week": wks[-2] if len(wks) > 1 else "", "rows": out_rows}
+    units = [u for v in sel.values() for u in v["rows"]]
     units += list(watched.values())
     order_path = os.path.join(OUT, "creative_thumbs.json")
     try:
@@ -340,16 +364,16 @@ def build_creatives():
 
     def row(u):
         p = pos.get(u["id"])
-        r = {k: u.get(k) for k in ("id", "app", "p", "net", "type", "fs", "ls", "share", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
+        r = {k: u.get(k) for k in ("id", "app", "p", "net", "type", "fs", "ls", "share", "prev", "was", "g", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
         r["sh"], r["ix"] = ("c-%d" % (p // CPER), p % CPER) if p is not None else ("", -1)
         return r
     out = {"generated": arc.get("generated", ""), "tw": CW, "th": CH, "cols": CCOLS, "sheets": sheets,
-           "rising": {k: [{"week": wk, "rows": [row(u) for u in rising[k][wk]]} for wk in wks] for k, wks in rweeks.items()},
-           "watched": sorted((row(u) for u in watched.values()), key=lambda r: (r.get("fs") or "", r.get("share") or 0), reverse=True),
+           "rising": {k: [{"week": v["week"], "prev_week": v["prev_week"], "rows": [row(u) for u in v["rows"]]}] for k, v in sel.items()},
+           "tracked": sorted((row(u) for u in watched.values()), key=lambda r: (r.get("fs") or "", r.get("share") or 0), reverse=True),
            "apps": apps}
     with open(os.path.join(OUT, "creatives.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"creatives: {sum(len(w['rows']) for v in out['rising'].values() for w in v)} rising, {len(out['watched'])} watched, {len(add)} yeni resim, paket {sorted(sheets)}")
+    print(f"creatives: {sum(len(w['rows']) for v in out['rising'].values() for w in v)} rising, {len(out['tracked'])} tracked, {len(add)} yeni resim, paket {sorted(sheets)}")
     return sheets, out
 
 
