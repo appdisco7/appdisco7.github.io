@@ -439,6 +439,165 @@ def build_creatives():
     return sheets, out
 
 
+# ---- Store onizlemesi: magaza bilgisi + ekran goruntusu paketleri (art/store.json + art/ic/s-<n>.webp) ----
+SW, SH, SPER, SCOLS, SHOTS = 96, 208, 128, 16, 3
+STORE_DAYS = 7   # bilgi bu kadar gunde bir yenilenir; ekran goruntuleri bir kez paketlenir
+
+
+def shot_url(u):
+    if "mzstatic.com" in u:
+        return re.sub(r"/[^/]+\.(jpg|jpeg|png|webp)$", "/%dx0w.jpg" % (SW * 2 + 8), u)
+    if "googleusercontent.com" in u or "ggpht.com" in u:
+        return re.sub(r"=[^/]*$", "", u) + "=w%d-h%d" % (SW * 2, SH * 2)
+    return u
+
+
+def fetch_shot(u):
+    if not u:
+        return None
+    if OFFLINE:
+        h = abs(hash(u))
+        return Image.new("RGB", (SW, SH), (h % 256, (h >> 8) % 256, (h >> 16) % 256))
+    for attempt in range(2):
+        try:
+            with urlopen(Request(shot_url(u), headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as r:
+                im = Image.open(io.BytesIO(r.read())).convert("RGB")
+            im.thumbnail((SW, SH), Image.LANCZOS)
+            box = Image.new("RGB", (SW, SH), (24, 24, 28))
+            box.paste(im, ((SW - im.size[0]) // 2, (SH - im.size[1]) // 2))
+            return box
+        except Exception:
+            time.sleep(1 + attempt)
+    return None
+
+
+def ios_details(ids):
+    out = {}
+    for i in range(0, len(ids), 100):
+        try:
+            with urlopen(Request("https://itunes.apple.com/lookup?country=us&entity=software&id=" + ",".join(ids[i:i + 100]),
+                                 headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as r:
+                res = json.loads(r.read()).get("results") or []
+        except Exception as e:
+            print("itunes lookup hata:", e)
+            continue
+        for x in res:
+            if not x.get("trackId"):
+                continue
+            out[str(x["trackId"])] = {
+                "n": x.get("trackName", ""), "a": x.get("sellerName") or x.get("artistName", ""),
+                "d": (x.get("description") or "")[:420], "ra": round(x.get("averageUserRating") or 0, 1),
+                "rc": x.get("userRatingCount") or 0, "g": ", ".join((x.get("genres") or [])[:3]),
+                "v": x.get("version", ""), "upd": (x.get("currentVersionReleaseDate") or "")[:10],
+                "rel": (x.get("releaseDate") or "")[:10], "sz": int(x.get("fileSizeBytes") or 0) // 1048576,
+                "ca": x.get("contentAdvisoryRating", ""), "pr": x.get("formattedPrice", ""),
+                "icon": x.get("artworkUrl100", ""),
+                "ss": (x.get("screenshotUrls") or x.get("ipadScreenshotUrls") or [])[:SHOTS]}
+        time.sleep(0.5)
+    return out
+
+
+def gp_details(pkg):
+    if gp_app is None:
+        return None
+    for attempt in range(2):
+        try:
+            x = gp_app(pkg, lang="en", country="us")
+            return {"n": x.get("title", ""), "a": x.get("developer", ""), "d": (x.get("description") or "")[:420],
+                    "ra": round(x.get("score") or 0, 1), "rc": x.get("ratings") or 0, "ins": x.get("installs") or "",
+                    "g": x.get("genre", ""), "v": x.get("version") or "", "upd": time.strftime("%Y-%m-%d", time.gmtime(x["updated"])) if x.get("updated") else "",
+                    "rel": x.get("released") or "", "ca": x.get("contentRating", ""), "icon": x.get("icon", ""),
+                    "ss": (x.get("screenshots") or [])[:SHOTS]}
+        except Exception as e:
+            if "not found" in str(e).lower() or "404" in str(e):
+                return {}
+            time.sleep(2)
+    return None
+
+
+def build_store(keys):
+    """keys: ["i:<id>" | "a:<pkg>"] -> art/store.json + art/ic/s-<n>.webp"""
+    path = os.path.join(OUT, "store.json")
+    try:
+        old = json.load(open(path, encoding="utf-8")).get("apps") or {}
+    except Exception:
+        old = {}
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    cutoff = time.strftime("%Y-%m-%d", time.gmtime(time.time() - STORE_DAYS * 86400))
+    keys = list(dict.fromkeys(keys))
+    stale = [k for k in keys if (old.get(k) or {}).get("at", "") < cutoff]
+    info = {}
+    ios = [k[2:] for k in stale if k.startswith("i:")]
+    for k, v in ios_details(ios).items():
+        info["i:" + k] = v
+    andr = [k[2:] for k in stale if k.startswith("a:")]
+    with ThreadPoolExecutor(8) as ex:
+        for pkg, v in zip(andr, ex.map(gp_details, andr)):
+            if v is not None:
+                info["a:" + pkg] = v
+    apps = {}
+    for k in keys:
+        if k in info:
+            apps[k] = dict(info[k], at=today)
+            if k in old and old[k].get("sh"):
+                apps[k]["sh"] = old[k]["sh"]
+        elif k in old:
+            apps[k] = old[k]
+    # ekran goruntuleri: her uygulama icin bir kez
+    order_path = os.path.join(OUT, "shot_index.json")
+    try:
+        order = json.load(open(order_path, encoding="utf-8"))
+    except Exception:
+        order = {"ids": [], "miss": []}
+    pos = {u: i for i, u in enumerate(order["ids"])}
+    miss = set(order.get("miss", []))
+    todo = []
+    for k, v in apps.items():
+        if v.get("sh") is None and v.get("ss"):
+            for j, u in enumerate(v["ss"]):
+                sid = "%s#%d" % (k, j)
+                if sid not in pos and sid not in miss:
+                    todo.append((sid, u))
+    t0 = time.time()
+    with ThreadPoolExecutor(32) as ex:
+        ims = list(ex.map(lambda t: fetch_shot(t[1]), todo))
+    add = []
+    for (sid, _), im in zip(todo, ims):
+        if im is None:
+            miss.add(sid)
+        else:
+            pos[sid] = len(order["ids"]); order["ids"].append(sid); add.append((pos[sid], im))
+    for si in sorted({i // SPER for i, _ in add}):
+        p = os.path.join(OUT, "ic", "s-%d.webp" % si)
+        n = min(SPER, len(order["ids"]) - si * SPER)
+        sheet = Image.new("RGB", (SCOLS * SW, ((n + SCOLS - 1) // SCOLS) * SH), (24, 24, 28))
+        if os.path.exists(p):
+            sheet.paste(Image.open(p).convert("RGB"), (0, 0))
+        for i, im in add:
+            if i // SPER == si:
+                j = i % SPER
+                sheet.paste(im, ((j % SCOLS) * SW, (j // SCOLS) * SH))
+        sheet.save(p, "WEBP", quality=55, method=4)
+    order["miss"] = sorted(miss)
+    json.dump(order, open(order_path, "w", encoding="utf-8"), separators=(",", ":"))
+    for k, v in apps.items():
+        if v.get("sh") is None and v.get("ss"):
+            got = [pos["%s#%d" % (k, j)] for j in range(len(v["ss"])) if "%s#%d" % (k, j) in pos]
+            if got or all("%s#%d" % (k, j) in miss for j in range(len(v["ss"]))):
+                v["sh"] = [["s-%d" % (i // SPER), i % SPER] for i in got]
+    sheets = {}
+    for i in range(len(order["ids"])):
+        n = "s-%d" % (i // SPER)
+        sheets[n] = sheets.get(n, 0) + 1
+    out = {"sw": SW, "sh": SH, "cols": SCOLS, "sheets": sheets,
+           # ss (adresler) yalnizca ekran goruntusu henuz paketlenmemisse tutulur
+           "apps": {k: {kk: vv for kk, vv in v.items() if kk != "icon" and not (kk == "ss" and v.get("sh") is not None)} for k, v in apps.items()}}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"store: {len(apps)} uygulama, {len(info)} yenilendi, {len(add)} yeni ekran goruntusu ({time.time()-t0:.0f} sn), paket {len(sheets)}")
+    return sheets
+
+
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
@@ -506,10 +665,22 @@ def main():
                         "sh": sh, "ix": ix})
     rsheets, rk = build_ranks()
     csheets, cr = build_creatives()
+    skeys = ["i:" + a["id"] for a in (rk or {}).get("apps", [])]
+    skeys += ["i:" + a["id"] for a in ((cr or {}).get("ads") or {}).get("apps", [])]
+    try:
+        skeys += [g["p"] + ":" + str(g["id"]) for g in json.load(open(os.path.join(OUT, "watch.json"), encoding="utf-8")).get("games", [])]
+    except Exception:
+        pass
+    skeys += [r["p"] + ":" + str(r["id"]) for r in out if r.get("t")]
+    try:
+        ssheets = build_store(skeys)
+    except Exception as e:
+        print("store atlandi:", e)
+        ssheets = None
     # artik kullanilmayan paketleri sil (eski NN.webp duzeni dahil)
     for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
         b = os.path.basename(f)[:-5]
-        if b not in sheets and b not in rsheets and b not in csheets:
+        if b not in sheets and b not in rsheets and b not in csheets and not (b.startswith("s-") and (ssheets is None or b in ssheets)):
             os.remove(f)
     data = {"generated": feed.get("generated", ""), "new_days": feed.get("new_days", 30),
             "follow_days": feed.get("follow_days", 90), "px": PX, "per": PER, "cols": COLS,
@@ -528,6 +699,10 @@ def main():
     if cr:
         man["creatives.json"] = sha(os.path.join(OUT, "creatives.json"))
         for sh in sorted(csheets):
+            man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
+    if ssheets is not None and os.path.exists(os.path.join(OUT, "store.json")):
+        man["store.json"] = sha(os.path.join(OUT, "store.json"))
+        for sh in sorted(ssheets):
             man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"generated": data["generated"], "files": man}, f, indent=1)
