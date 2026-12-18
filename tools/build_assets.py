@@ -300,7 +300,7 @@ def build_creatives():
         wks = sorted(weeks)
         if not wks:
             continue
-        cur = weeks[wks[-1]]
+        cur = [u for u in weeks[wks[-1]] if u.get("type") != "banner"]  # banner'lar Top/Fastest growing'de gosterilmez
         prev = {u["id"]: u.get("share") or 0 for u in weeks[wks[-2]]} if len(wks) > 1 else None
         rows = []
         for u in cur:
@@ -309,7 +309,12 @@ def build_creatives():
                 r["prev"] = prev.get(u["id"], 0)
                 r["was"] = 1 if u["id"] in prev else 0
             rows.append(r)
-        top = [r for r in rows if (r.get("rank") or 999) <= 30]
+        bynet = {}
+        for r in rows:
+            bynet.setdefault(r.get("net"), []).append(r)
+        top = [r for v in bynet.values() for r in sorted(v, key=lambda r: -(r.get("share") or 0))[:30]]
+        for r in top:
+            r["t"] = 1
         grow = sorted((r for r in rows if prev is not None), key=lambda r: (r.get("share") or 0) - r["prev"], reverse=True)[:80]
         for r in grow:
             r["g"] = 1
@@ -364,7 +369,7 @@ def build_creatives():
 
     def row(u):
         p = pos.get(u["id"])
-        r = {k: u.get(k) for k in ("id", "cid", "app", "p", "net", "type", "fs", "ls", "share", "prev", "was", "g", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
+        r = {k: u.get(k) for k in ("id", "cid", "app", "p", "net", "type", "fs", "ls", "share", "prev", "was", "g", "t", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
         r["sh"], r["ix"] = ("c-%d" % (p // CPER), p % CPER) if p is not None else ("", -1)
         return r
     out = {"generated": arc.get("generated", ""), "tw": CW, "th": CH, "cols": CCOLS, "sheets": sheets,
