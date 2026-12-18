@@ -280,7 +280,7 @@ ADS_POS = {}
 
 
 def build_ads(arc):
-    """creatives.json["ads"] -> {apps:[...], cats:{puzzle:{week, prev_week, nets:{net:[[i, rank, sov, prev_rank]]}, hist:{i:[rank..]}, weeks:[...]}}}"""
+    """creatives.json["ads"] -> {apps:[...], cats:{puzzle:{week, prev_week, nets:{net:[[i, rank, sov, prev_rank]]}, hist:{net:{i:[rank..]}}, weeks:[...]}}}"""
     ads, info = arc.get("ads") or {}, arc.get("ad_apps") or {}
     idx, alist = {}, []
 
@@ -304,12 +304,14 @@ def build_ads(arc):
             pr = {r["id"]: n + 1 for n, r in enumerate(prev[net])} if prev is not None and net in prev else None
             nets[net] = [[ai(r["id"]), n + 1, r.get("sov"), (pr.get(r["id"]) if pr is not None else -1)] for n, r in enumerate(rows)]
         hist = {}
-        for wk in wks:
-            for n, r in enumerate((weeks[wk].get("All Networks") or [])):
-                if r["id"] in idx:
-                    hist.setdefault(str(idx[r["id"]]), {})[wk] = n + 1
-        cats[cat] = {"week": wks[-1], "prev_week": wks[-2] if len(wks) > 1 else "", "weeks": wks,
-                     "nets": nets, "hist": {k: [v.get(w) for w in wks] for k, v in hist.items()}}
+        for net in nets:
+            h = {}
+            for wk in wks:
+                for n, r in enumerate(weeks[wk].get(net) or []):
+                    if r["id"] in idx:
+                        h.setdefault(str(idx[r["id"]]), {})[wk] = n + 1
+            hist[net] = {k: [v.get(w) for w in wks] for k, v in h.items()}
+        cats[cat] = {"week": wks[-1], "prev_week": wks[-2] if len(wks) > 1 else "", "weeks": wks, "nets": nets, "hist": hist}
     return {"apps": alist, "cats": cats} if cats else None
 
 
