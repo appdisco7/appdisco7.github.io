@@ -177,6 +177,16 @@ def build_ranks():
             for r in weeks[wk]:
                 used.append(str(r["id"]))
     used = list(dict.fromkeys(used))
+    # Marketing > Advertisers: reklam veren oyunlarin ikonlari da r-* paketlerine girer
+    try:
+        carc = json.load(open(CREATIVES, encoding="utf-8"))
+    except Exception:
+        carc = {}
+    adkeys = []
+    for k, v in (carc.get("ad_apps") or {}).items():
+        adkeys.append(k)
+        if v.get("icon") and not apps.get(k, {}).get("icon"):
+            apps[k] = dict(apps.get(k, {}), icon=v["icon"])
     wgames = {k: g for k, g in (warc.get("games") or {}).items() if g.get("on")}
     wkeys = []
     for k, g in wgames.items():
@@ -186,7 +196,7 @@ def build_ranks():
             apps[ik] = {"icon": g["meta"]["icon"]}
     if not used and not wkeys:
         return {}, None
-    pool = list(dict.fromkeys(used + wkeys))
+    pool = list(dict.fromkeys(used + wkeys + adkeys))
     order_path = os.path.join(OUT, "rank_icons.json")
     try:
         order = json.load(open(order_path, encoding="utf-8"))
@@ -261,8 +271,46 @@ def build_ranks():
     with open(os.path.join(OUT, "watch.json"), "w", encoding="utf-8") as f:
         json.dump(wout, f, ensure_ascii=False, separators=(",", ":"))
     out["has_ranks"] = bool(dates)
+    ADS_POS.update(pos)
     print(f"ranks: {len(dates)} gun, {len(alist)} oyun, {len(add)} yeni ikon, paket {sorted(sheets)}")
     return sheets, out
+
+
+ADS_POS = {}
+
+
+def build_ads(arc):
+    """creatives.json["ads"] -> {apps:[...], cats:{puzzle:{week, prev_week, nets:{net:[[i, rank, sov, prev_rank]]}, hist:{i:[rank..]}, weeks:[...]}}}"""
+    ads, info = arc.get("ads") or {}, arc.get("ad_apps") or {}
+    idx, alist = {}, []
+
+    def ai(k):
+        if k not in idx:
+            a = info.get(k, {})
+            p = ADS_POS.get(k)
+            idx[k] = len(alist)
+            alist.append({"id": k, "n": a.get("n", ""), "a": a.get("a", ""), "u": a.get("u", ""), "g": a.get("g", ""),
+                          "rel": a.get("rel", ""), "t": a.get("t", 0),
+                          "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
+        return idx[k]
+    cats = {}
+    for cat, weeks in ads.items():
+        wks = sorted(weeks)
+        if not wks:
+            continue
+        cur, prev = weeks[wks[-1]], (weeks[wks[-2]] if len(wks) > 1 else None)
+        nets = {}
+        for net, rows in cur.items():
+            pr = {r["id"]: n + 1 for n, r in enumerate(prev[net])} if prev is not None and net in prev else None
+            nets[net] = [[ai(r["id"]), n + 1, r.get("sov"), (pr.get(r["id"]) if pr is not None else -1)] for n, r in enumerate(rows)]
+        hist = {}
+        for wk in wks:
+            for n, r in enumerate((weeks[wk].get("All Networks") or [])):
+                if r["id"] in idx:
+                    hist.setdefault(str(idx[r["id"]]), {})[wk] = n + 1
+        cats[cat] = {"week": wks[-1], "prev_week": wks[-2] if len(wks) > 1 else "", "weeks": wks,
+                     "nets": nets, "hist": {k: [v.get(w) for w in wks] for k, v in hist.items()}}
+    return {"apps": alist, "cats": cats} if cats else None
 
 
 def fetch_thumb(u):
@@ -376,6 +424,13 @@ def build_creatives():
            "rising": {k: [{"week": v["week"], "prev_week": v["prev_week"], "rows": [row(u) for u in v["rows"]]}] for k, v in sel.items()},
            "tracked": sorted((row(u) for u in watched.values()), key=lambda r: (r.get("fs") or "", r.get("share") or 0), reverse=True),
            "apps": apps}
+    try:
+        ads = build_ads(arc)
+    except Exception as e:
+        print("ads atlandi:", e)
+        ads = None
+    if ads:
+        out["ads"] = ads
     with open(os.path.join(OUT, "creatives.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     print(f"creatives: {sum(len(w['rows']) for v in out['rising'].values() for w in v)} rising, {len(out['tracked'])} tracked, {len(add)} yeni resim, paket {sorted(sheets)}")
