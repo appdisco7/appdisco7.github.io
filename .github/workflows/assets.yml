@@ -6,7 +6,7 @@ name: AppDisco artifact verisi
 on:
   push:
     branches: [main]
-    paths: [feed.json, ranks.json, watch.json]
+    paths: [feed.json, ranks.json, watch.json, creatives.json]
   workflow_dispatch:
 
 permissions:
