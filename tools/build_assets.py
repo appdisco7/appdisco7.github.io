@@ -24,6 +24,8 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else "feed.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "art"
 RANKS = sys.argv[3] if len(sys.argv) > 3 else "ranks.json"
 WATCH = sys.argv[4] if len(sys.argv) > 4 else "watch.json"
+CREATIVES = sys.argv[5] if len(sys.argv) > 5 else "creatives.json"
+CW, CH, CPER, CCOLS = 108, 192, 128, 16   # creative kucuk resimleri (9:16 kutu)
 RANK_WINDOW = 90   # artifact'a giden son gun sayisi (arsivin tamami ranks.json'da kalir)
 PX = 96
 PER = 256
@@ -263,6 +265,94 @@ def build_ranks():
     return sheets, out
 
 
+def fetch_thumb(u):
+    """Creative kucuk resmi -> CW x CH kutuya ortalanmis (kenar bosluklari koyu)."""
+    if not u:
+        return None
+    if OFFLINE:
+        h = abs(hash(u))
+        return Image.new("RGB", (CW, CH), (h % 256, (h >> 8) % 256, (h >> 16) % 256))
+    for attempt in range(3):
+        try:
+            with urlopen(Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as r:
+                im = Image.open(io.BytesIO(r.read())).convert("RGB")
+            im.thumbnail((CW, CH), Image.LANCZOS)
+            box = Image.new("RGB", (CW, CH), (24, 24, 28))
+            box.paste(im, ((CW - im.width) // 2, (CH - im.height) // 2))
+            return box
+        except Exception:
+            time.sleep(1 + attempt)
+    return None
+
+
+def build_creatives():
+    """creatives.json (ST Ad Intelligence) -> art/creatives.json + art/ic/c-<n>.webp.
+    Kucuk resim sirasi art/creative_thumbs.json'da sabit (yalnizca sona eklenir)."""
+    try:
+        arc = json.load(open(CREATIVES, encoding="utf-8"))
+    except Exception as e:
+        print("creatives.json yok/okunamadi:", e)
+        return {}, None
+    rising, watched, apps = arc.get("rising") or {}, arc.get("watched") or {}, arc.get("apps") or {}
+    rweeks = {k: sorted(v)[-4:] for k, v in rising.items()}
+    units = []
+    for k, wks in rweeks.items():
+        for wk in wks:
+            units += rising[k][wk]
+    units += list(watched.values())
+    order_path = os.path.join(OUT, "creative_thumbs.json")
+    try:
+        order = json.load(open(order_path, encoding="utf-8"))
+    except Exception:
+        order = {"ids": [], "miss": []}
+    pos = {u: i for i, u in enumerate(order["ids"])}
+    miss = set(order.get("miss", []))
+    todo, seen = [], set()
+    for u in units:
+        if u["id"] not in pos and u["id"] not in miss and u["id"] not in seen and u.get("thumb"):
+            todo.append(u); seen.add(u["id"])
+    with ThreadPoolExecutor(16) as ex:
+        ims = list(ex.map(lambda u: fetch_thumb(u.get("thumb")), todo))
+    add = []
+    for u, im in zip(todo, ims):
+        if im is None:
+            miss.add(u["id"]); continue
+        pos[u["id"]] = len(order["ids"]); order["ids"].append(u["id"]); add.append((pos[u["id"]], im))
+    for si in sorted({i // CPER for i, _ in add}):
+        path = os.path.join(OUT, "ic", "c-%d.webp" % si)
+        n = min(CPER, len(order["ids"]) - si * CPER)
+        rows = (n + CCOLS - 1) // CCOLS
+        sheet = Image.new("RGB", (CCOLS * CW, rows * CH), (24, 24, 28))
+        if os.path.exists(path):
+            old = Image.open(path).convert("RGB")
+            sheet.paste(old, (0, 0))
+        for i, im in add:
+            if i // CPER == si:
+                j = i % CPER
+                sheet.paste(im, ((j % CCOLS) * CW, (j // CCOLS) * CH))
+        sheet.save(path, "WEBP", quality=70, method=4)
+    order["miss"] = sorted(miss)
+    json.dump(order, open(order_path, "w", encoding="utf-8"), separators=(",", ":"))
+    sheets = {}
+    for i in range(len(order["ids"])):
+        n = "c-%d" % (i // CPER)
+        sheets[n] = sheets.get(n, 0) + 1
+
+    def row(u):
+        p = pos.get(u["id"])
+        r = {k: u.get(k) for k in ("id", "app", "p", "net", "type", "fs", "ls", "share", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
+        r["sh"], r["ix"] = ("c-%d" % (p // CPER), p % CPER) if p is not None else ("", -1)
+        return r
+    out = {"generated": arc.get("generated", ""), "tw": CW, "th": CH, "cols": CCOLS, "sheets": sheets,
+           "rising": {k: [{"week": wk, "rows": [row(u) for u in rising[k][wk]]} for wk in wks] for k, wks in rweeks.items()},
+           "watched": sorted((row(u) for u in watched.values()), key=lambda r: (r.get("fs") or "", r.get("share") or 0), reverse=True),
+           "apps": apps}
+    with open(os.path.join(OUT, "creatives.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"creatives: {sum(len(w['rows']) for v in out['rising'].values() for w in v)} rising, {len(out['watched'])} watched, {len(add)} yeni resim, paket {sorted(sheets)}")
+    return sheets, out
+
+
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
@@ -329,9 +419,11 @@ def main():
                         "up": r.get("updates") or 0, "rl": r.get("relaunch_of") or "", "pc": pc_of(r),
                         "sh": sh, "ix": ix})
     rsheets, rk = build_ranks()
+    csheets, cr = build_creatives()
     # artik kullanilmayan paketleri sil (eski NN.webp duzeni dahil)
     for f in glob.glob(os.path.join(OUT, "ic", "*.webp")):
-        if os.path.basename(f)[:-5] not in sheets and os.path.basename(f)[:-5] not in rsheets:
+        b = os.path.basename(f)[:-5]
+        if b not in sheets and b not in rsheets and b not in csheets:
             os.remove(f)
     data = {"generated": feed.get("generated", ""), "new_days": feed.get("new_days", 30),
             "follow_days": feed.get("follow_days", 90), "px": PX, "per": PER, "cols": COLS,
@@ -346,6 +438,10 @@ def main():
             man["ranks.json"] = sha(os.path.join(OUT, "ranks.json"))
         man["watch.json"] = sha(os.path.join(OUT, "watch.json"))
         for sh in sorted(rsheets):
+            man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
+    if cr:
+        man["creatives.json"] = sha(os.path.join(OUT, "creatives.json"))
+        for sh in sorted(csheets):
             man["ic/%s.webp" % sh] = sha(os.path.join(OUT, "ic", sh + ".webp"))
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"generated": data["generated"], "files": man}, f, indent=1)
