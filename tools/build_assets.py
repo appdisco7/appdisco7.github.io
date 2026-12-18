@@ -364,7 +364,7 @@ def build_creatives():
 
     def row(u):
         p = pos.get(u["id"])
-        r = {k: u.get(k) for k in ("id", "app", "p", "net", "type", "fs", "ls", "share", "prev", "was", "g", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
+        r = {k: u.get(k) for k in ("id", "cid", "app", "p", "net", "type", "fs", "ls", "share", "prev", "was", "g", "dur", "w", "h", "url", "html", "msg", "rank", "seen") if u.get(k) not in (None, "")}
         r["sh"], r["ix"] = ("c-%d" % (p // CPER), p % CPER) if p is not None else ("", -1)
         return r
     out = {"generated": arc.get("generated", ""), "tw": CW, "th": CH, "cols": CCOLS, "sheets": sheets,
