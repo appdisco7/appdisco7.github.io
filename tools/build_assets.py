@@ -290,7 +290,7 @@ def build_ads(arc):
             p = ADS_POS.get(k)
             idx[k] = len(alist)
             alist.append({"id": k, "n": a.get("n", ""), "a": a.get("a", ""), "u": a.get("u", ""), "g": a.get("g", ""),
-                          "rel": a.get("rel", ""), "t": a.get("t", 0),
+                          "rel": a.get("rel", ""), "t": a.get("t", 0), "s": (arc.get("ad_sales") or {}).get(k),
                           "sh": "r-%d" % (p // PER) if p is not None else "", "ix": p % PER if p is not None else -1})
         return idx[k]
     cats = {}
